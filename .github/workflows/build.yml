@@ -1,4 +1,7 @@
+# CWolker V4 ULTIMATE - workflow build (dikelola otomatis oleh bot; perubahan manual akan ditimpa oleh /buildedit)
+# cwolker-workflow-version: 4.0.0
 name: Build APK (Flutter / Gradle / Web2APK Auto)
+run-name: "cwolker ${{ github.event.inputs.jobId }}"
 
 on:
   workflow_dispatch:
@@ -16,6 +19,21 @@ on:
         description: 'release / debug'
         required: false
         default: 'release'
+      output_format:
+        description: 'apk / aab / both'
+        required: false
+        default: 'apk'
+      abi_mode:
+        description: 'both / split / arm64 / arm32'
+        required: false
+        default: 'both'
+      flutter_version:
+        description: 'Flutter version, kosong = default'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
 
 concurrency:
   group: build-${{ github.event.inputs.jobId }}
@@ -26,29 +44,48 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      GRADLE_OPTS: >-
-        -Dorg.gradle.daemon=false
-        -Dorg.gradle.parallel=true
-        -Dorg.gradle.caching=true
-        -Dorg.gradle.configureondemand=true
-        -Dorg.gradle.workers.max=4
-        -Dorg.gradle.jvmargs=-Xmx3g
-      TARGET_PLATFORMS: android-arm,android-arm64
-      GRADLE_ABIS: armeabi-v7a,arm64-v8a
+      DEFAULT_FLUTTER_VERSION: '3.38.0'
+      JOB_ID: ${{ github.event.inputs.jobId }}
+      BUILD_PAYLOAD: ${{ github.event.inputs.payload }}
+      BUILD_TYPE_IN: ${{ github.event.inputs.build_type }}
+      FORMAT_IN: ${{ github.event.inputs.output_format }}
+      ABI_IN: ${{ github.event.inputs.abi_mode }}
+      FLUTTER_IN: ${{ github.event.inputs.flutter_version }}
+      GRADLE_OPTS: '-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=4'
 
     steps:
-      - name: Parse payload
-        env:
-          BUILD_PAYLOAD: ${{ github.event.inputs.payload }}
+      - name: Validate inputs and parse payload
         run: |
           set -euo pipefail
-          # Pass payload through an environment variable to avoid shell interpolation.
+          START_EPOCH=$(date +%s)
+          echo "START_EPOCH=$START_EPOCH" >> "$GITHUB_ENV"
+
+          fail() { echo "::error::$1"; exit 1; }
+          reject_nl() { case "$1" in *$'\n'*|*$'\r'*) fail "$2 tidak boleh berisi baris baru.";; esac; }
+
           printf '%s' "$BUILD_PAYLOAD" > payload.json
-          jq -e 'type == "object"' payload.json >/dev/null || { echo "::error::Payload harus berupa JSON object yang valid."; exit 1; }
+          jq -e 'type == "object"' payload.json >/dev/null || fail "Payload harus berupa JSON object yang valid."
           echo "Payload JSON valid."
 
+          [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || fail "jobId tidak valid."
+          BT="${BUILD_TYPE_IN:-release}"
+          [[ "$BT" == "release" || "$BT" == "debug" ]] || fail "build_type hanya boleh release atau debug."
+          FMT="${FORMAT_IN:-apk}"
+          [[ "$FMT" =~ ^(apk|aab|both)$ ]] || fail "output_format hanya boleh apk, aab, atau both."
+          ABI="${ABI_IN:-both}"
+          [[ "$ABI" =~ ^(both|split|arm64|arm32)$ ]] || fail "abi_mode hanya boleh both, split, arm64, atau arm32."
+          FLV="${FLUTTER_IN:-}"
+          if [ -n "$FLV" ] && ! [[ "$FLV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then fail "flutter_version harus berformat x.y.z"; fi
+
+          {
+            echo "BUILD_TYPE=$BT"
+            echo "OUTPUT_FORMAT=$FMT"
+            echo "ABI_MODE=$ABI"
+            echo "FLUTTER_VER=${FLV:-$DEFAULT_FLUTTER_VERSION}"
+          } >> "$GITHUB_ENV"
+
           MODE=$(jq -r '.mode // empty' payload.json)
-          if [ -n "$MODE" ] && [ "$MODE" != "url" ] && [ "$MODE" != "zip" ]; then echo "::error::Mode hanya boleh url atau zip."; exit 1; fi
+          if [ -n "$MODE" ] && [ "$MODE" != "url" ] && [ "$MODE" != "zip" ]; then fail "Mode hanya boleh url atau zip."; fi
           if [ -z "$MODE" ]; then
             if jq -e '.appName' payload.json >/dev/null 2>&1; then MODE="url"; else MODE="zip"; fi
           fi
@@ -58,34 +95,26 @@ jobs:
             WEB_URL=$(jq -r '.url // empty' payload.json)
             APP_NAME=$(jq -r '.appName // "WebApp"' payload.json)
             ICON_URL=$(jq -r '.iconUrl // empty' payload.json)
-            if [ -z "$WEB_URL" ]; then
-              echo "::error::mode=url tapi gak ada 'url' website di payload"
-              exit 1
-            fi
-            if [[ "$WEB_URL" != http://* && "$WEB_URL" != https://* ]] || [[ "$WEB_URL" == *$'
-'* ]]; then echo "::error::URL website harus berupa URL HTTP(S) satu baris."; exit 1; fi
-            if [[ "$APP_NAME" == *$'
-'* || "$APP_NAME" == *$''* ]]; then echo "::error::Nama aplikasi tidak boleh berisi baris baru."; exit 1; fi
-            if [[ -n "$ICON_URL" && ("$ICON_URL" != http://* && "$ICON_URL" != https://*) ]]; then echo "::error::iconUrl harus menggunakan HTTP(S)."; exit 1; fi
-            if [[ "$ICON_URL" == *$'
-'* || "$ICON_URL" == *$''* ]]; then echo "::error::iconUrl tidak boleh berisi baris baru."; exit 1; fi
-            echo "WEB_URL=$WEB_URL" >> "$GITHUB_ENV"
-            echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
-            echo "ICON_URL=$ICON_URL" >> "$GITHUB_ENV"
-            echo "✅ Mode: Web2APK -> $WEB_URL ($APP_NAME)"
+            [ -n "$WEB_URL" ] || fail "mode=url tapi tidak ada 'url' website di payload"
+            [[ "$WEB_URL" =~ ^https?://[^[:space:]]+$ ]] || fail "URL website harus berupa URL HTTP(S) satu baris."
+            reject_nl "$APP_NAME" "Nama aplikasi"
+            if [ -n "$ICON_URL" ] && ! [[ "$ICON_URL" =~ ^https?://[^[:space:]]+$ ]]; then fail "iconUrl harus berupa URL HTTP(S) satu baris."; fi
+            {
+              echo "WEB_URL=$WEB_URL"
+              echo "APP_NAME=$APP_NAME"
+              echo "ICON_URL=$ICON_URL"
+            } >> "$GITHUB_ENV"
+            echo "Mode: Web2APK -> $WEB_URL ($APP_NAME)"
           else
             ZIP_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
-            if [ -z "$ZIP_URL" ]; then
-              echo "::error::Tidak ada zipAssetUrl / url di payload"
-              exit 1
-            fi
-            if [[ ("$ZIP_URL" != http://* && "$ZIP_URL" != https://*) || "$ZIP_URL" == *$'
-'* ]]; then echo "::error::ZIP URL harus berupa URL HTTP(S) satu baris."; exit 1; fi
+            [ -n "$ZIP_URL" ] || fail "Tidak ada zipAssetUrl / url di payload"
+            [[ "$ZIP_URL" =~ ^https?://[^[:space:]]+$ ]] || fail "ZIP URL harus berupa URL HTTP(S) satu baris."
             echo "ZIP_URL=$ZIP_URL" >> "$GITHUB_ENV"
-            echo "✅ Mode: ZIP project -> $ZIP_URL"
+            echo "Mode: ZIP project -> $ZIP_URL"
           fi
+          echo "Build: type=$BT format=$FMT abi=$ABI flutter=${FLV:-$DEFAULT_FLUTTER_VERSION}"
 
-      - name: Download & extract ZIP
+      - name: Download and extract ZIP
         if: env.MODE == 'zip'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -94,13 +123,15 @@ jobs:
           rm -rf project_raw project.zip
           mkdir -p project_raw
 
-          if [[ "$ZIP_URL" == *"api.github.com"* ]]; then
-            curl -fL --retry 3 --retry-delay 5 \
+          # Token GitHub hanya dikirim bila host persis api.github.com (bukan sekadar mengandung teks itu).
+          HOST=$(python3 -c 'import sys, urllib.parse as u; print(u.urlparse(sys.argv[1]).hostname or "")' "$ZIP_URL")
+          if [ "$HOST" = "api.github.com" ]; then
+            curl -fL --retry 3 --retry-delay 5 --max-filesize 524288000 \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/octet-stream" \
               -o project.zip "$ZIP_URL"
           else
-            curl -fL --retry 3 --retry-delay 5 -o project.zip "$ZIP_URL"
+            curl -fL --retry 3 --retry-delay 5 --max-filesize 524288000 -o project.zip "$ZIP_URL"
           fi
 
           ls -lh project.zip
@@ -116,6 +147,36 @@ jobs:
                -o -name "build.gradle" -o -name "build.gradle.kts" \) \
             -not -path "*/build/*" | head -30
 
+      - name: Detect project type
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "url" ]; then
+            echo "PROJECT_TYPE=flutter" >> "$GITHUB_ENV"
+            echo "Project akan di-generate (Web2APK)."
+            exit 0
+          fi
+
+          PUBSPEC=$(find project_raw -type f -name pubspec.yaml -not -path "*/build/*" -not -path "*/.dart_tool/*" | head -n 1)
+          GRADLEW=$(find project_raw -type f -name gradlew -not -path "*/build/*" | head -n 1)
+          SETTINGS=$(find project_raw -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) -not -path "*/build/*" | head -n 1)
+          echo "pubspec : ${PUBSPEC:-<none>}"
+          echo "gradlew : ${GRADLEW:-<none>}"
+          echo "settings: ${SETTINGS:-<none>}"
+
+          if [ -n "$PUBSPEC" ]; then
+            DIR=$(dirname "$PUBSPEC"); TYPE=flutter
+          elif [ -n "$GRADLEW" ]; then
+            DIR=$(dirname "$GRADLEW"); TYPE=gradle
+          elif [ -n "$SETTINGS" ]; then
+            DIR=$(dirname "$SETTINGS"); TYPE=gradle
+          else
+            echo "::error::Project tidak dikenali (bukan Flutter / bukan Gradle)."
+            find project_raw -maxdepth 3
+            exit 1
+          fi
+          { echo "PROJECT_TYPE=$TYPE"; echo "PROJECT_DIR=$DIR"; } >> "$GITHUB_ENV"
+          echo "Project $TYPE -> $DIR"
+
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
@@ -123,13 +184,126 @@ jobs:
           java-version: '17'
 
       - name: Setup Flutter
+        if: env.PROJECT_TYPE == 'flutter'
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.38.0'
+          flutter-version: ${{ github.event.inputs.flutter_version || '3.38.0' }}
           channel: stable
           cache: true
 
+      - name: Generate Web2APK project
+        if: env.MODE == 'url'
+        run: |
+          set -euo pipefail
+          SAFE_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]+/_/g; s/^_+//; s/^[0-9]+/a&/')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="webapp"
+          case "$SAFE_NAME" in flutter|test|dart|flutter_test|integration_test) SAFE_NAME="${SAFE_NAME}_app";; esac
+          export APP_NAME WEB_URL
+          DART_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; s=s.replace(chr(92),chr(92)*2).replace(chr(39),chr(92)+chr(39)); sys.stdout.write(s)")
+          XML_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; sys.stdout.write(''.join(c for c in s if c not in '&<>'+chr(34)))")
+          WEB_URL_SAFE=$(python3 -c "import os,sys; sys.stdout.write(os.environ['WEB_URL'].replace(chr(39),'%27'))")
+
+          mkdir -p project_raw
+          cd project_raw
+          echo "flutter create $SAFE_NAME ..."
+          flutter create --org com.ziperr --project-name "$SAFE_NAME" --platforms=android --no-pub "$SAFE_NAME" >/dev/null
+          cd "$SAFE_NAME"
+
+          echo "Menambah webview_flutter ..."
+          flutter pub add webview_flutter
+
+          HAS_ICON=false
+          if [ -n "${ICON_URL:-}" ]; then
+            mkdir -p assets
+            if curl -fsSL --max-time 20 --max-filesize 5242880 "$ICON_URL" -o assets/icon.png && [ -s assets/icon.png ]; then
+              MIME=$(file --brief --mime-type assets/icon.png)
+              if [ "$MIME" = "image/png" ] || [ "$MIME" = "image/jpeg" ]; then
+                HAS_ICON=true
+                cp assets/icon.png "$RUNNER_TEMP/icon-preview.img"
+                echo "ICON_SRC=$RUNNER_TEMP/icon-preview.img" >> "$GITHUB_ENV"
+                echo "Icon custom terdeteksi ($MIME), menambah flutter_launcher_icons ..."
+                flutter pub add dev:flutter_launcher_icons
+                printf 'flutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n' > flutter_launcher_icons.yaml
+              else
+                echo "::warning::iconUrl bukan PNG/JPEG ($MIME); memakai icon default Flutter."
+              fi
+            else
+              echo "::warning::Gagal mengunduh icon dari iconUrl; memakai icon default Flutter."
+            fi
+          fi
+
+          if [ "$HAS_ICON" = "true" ]; then
+            echo "Generate launcher icon ..."
+            dart run flutter_launcher_icons || echo "::warning::flutter_launcher_icons gagal, lanjut memakai icon default."
+          fi
+
+          export DART_APP_NAME WEB_URL_SAFE
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          void main() => runApp(const WebApp());
+
+          class WebApp extends StatelessWidget {
+            const WebApp({super.key});
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: '__DART_APP_NAME__',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true),
+                home: const WebViewPage(),
+              );
+            }
+          }
+
+          class WebViewPage extends StatefulWidget {
+            const WebViewPage({super.key});
+            @override
+            State<WebViewPage> createState() => _WebViewPageState();
+          }
+
+          class _WebViewPageState extends State<WebViewPage> {
+            late final WebViewController controller;
+
+            @override
+            void initState() {
+              super.initState();
+              controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..loadRequest(Uri.parse('__WEB_URL_SAFE__'));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                body: SafeArea(child: WebViewWidget(controller: controller)),
+              );
+            }
+          }
+          DART
+          python3 -c "import os; p='lib/main.dart'; c=open(p).read(); c=c.replace('__DART_APP_NAME__', os.environ['DART_APP_NAME']).replace('__WEB_URL_SAFE__', os.environ['WEB_URL_SAFE']); open(p,'w').write(c)"
+
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          XML_APP_NAME="$XML_APP_NAME" python3 - "$MANIFEST" <<'PY'
+          import os, re, sys
+          p = sys.argv[1]
+          c = open(p).read()
+          label = os.environ['XML_APP_NAME']
+          c = re.sub(r'android:label="[^"]*"', lambda m: 'android:label="%s"' % label, c, count=1)
+          if 'android.permission.INTERNET' not in c:
+              c = c.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          if 'usesCleartextTraffic' not in c:
+              c = c.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          open(p, 'w').write(c)
+          PY
+
+          cd ../..
+          echo "PROJECT_DIR=project_raw/$SAFE_NAME" >> "$GITHUB_ENV"
+          echo "Web2APK project di-generate -> project_raw/$SAFE_NAME"
+
       - name: Cache pub packages
+        if: env.PROJECT_TYPE == 'flutter'
         uses: actions/cache@v4
         with:
           path: ~/.pub-cache
@@ -145,291 +319,417 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('project_raw/**/*.gradle*', 'project_raw/**/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
 
-      - name: Detect / Generate project
-        id: detect
+      - name: Tune Gradle (non-destruktif)
         run: |
           set -euo pipefail
-
-          if [ "$MODE" = "url" ]; then
-            SAFE_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]+/_/g' | sed -E 's/^[0-9]+/a&/')
-            [ -z "$SAFE_NAME" ] && SAFE_NAME="webapp"
-            export APP_NAME WEB_URL
-            DART_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; s=s.replace(chr(92),chr(92)*2).replace(chr(39),chr(92)+chr(39)); sys.stdout.write(s)")
-            XML_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; sys.stdout.write(''.join(c for c in s if c not in '&<>'+chr(34)))")
-            WEB_URL_SAFE=$(python3 -c "import os,sys; sys.stdout.write(os.environ['WEB_URL'].replace(chr(39),'%27'))")
-
-            mkdir -p project_raw
-            cd project_raw
-            echo "🛠️  flutter create $SAFE_NAME ..."
-            flutter create --org com.ziperr --project-name "$SAFE_NAME" --platforms=android --no-pub "$SAFE_NAME" >/dev/null
-            cd "$SAFE_NAME"
-
-            echo "📦 Nambah webview_flutter ..."
-            flutter pub add webview_flutter
-
-            HAS_ICON=false
-            if [ -n "$ICON_URL" ]; then
-              mkdir -p assets
-              if curl -fsSL --max-time 20 "$ICON_URL" -o assets/icon.png && [ -s assets/icon.png ]; then
-                HAS_ICON=true
-                echo "🎨 Icon custom terdeteksi, nambah flutter_launcher_icons ..."
-                flutter pub add dev:flutter_launcher_icons
-                printf 'flutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n' > flutter_launcher_icons.yaml
-              else
-                echo "::warning::Gagal download icon dari $ICON_URL, pakai icon default Flutter."
-              fi
-            fi
-
-            if [ "$HAS_ICON" = "true" ]; then
-              echo "🎨 Generate launcher icon ..."
-              dart run flutter_launcher_icons || echo "::warning::flutter_launcher_icons gagal, lanjut pakai icon default."
-            fi
-
-            export DART_APP_NAME WEB_URL_SAFE
-            echo 'aW1wb3J0ICdwYWNrYWdlOmZsdXR0ZXIvbWF0ZXJpYWwuZGFydCc7CmltcG9ydCAncGFja2FnZTp3ZWJ2aWV3X2ZsdXR0ZXIvd2Vidmlld19mbHV0dGVyLmRhcnQnOwoKdm9pZCBtYWluKCkgPT4gcnVuQXBwKGNvbnN0IFdlYkFwcCgpKTsKCmNsYXNzIFdlYkFwcCBleHRlbmRzIFN0YXRlbGVzc1dpZGdldCB7CiAgY29uc3QgV2ViQXBwKHtzdXBlci5rZXl9KTsKICBAb3ZlcnJpZGUKICBXaWRnZXQgYnVpbGQoQnVpbGRDb250ZXh0IGNvbnRleHQpIHsKICAgIHJldHVybiBNYXRlcmlhbEFwcCgKICAgICAgdGl0bGU6ICdfX0RBUlRfQVBQX05BTUVfXycsCiAgICAgIGRlYnVnU2hvd0NoZWNrZWRNb2RlQmFubmVyOiBmYWxzZSwKICAgICAgdGhlbWU6IFRoZW1lRGF0YSh1c2VNYXRlcmlhbDM6IHRydWUpLAogICAgICBob21lOiBjb25zdCBXZWJWaWV3UGFnZSgpLAogICAgKTsKICB9Cn0KCmNsYXNzIFdlYlZpZXdQYWdlIGV4dGVuZHMgU3RhdGVmdWxXaWRnZXQgewogIGNvbnN0IFdlYlZpZXdQYWdlKHtzdXBlci5rZXl9KTsKICBAb3ZlcnJpZGUKICBTdGF0ZTxXZWJWaWV3UGFnZT4gY3JlYXRlU3RhdGUoKSA9PiBfV2ViVmlld1BhZ2VTdGF0ZSgpOwp9CgpjbGFzcyBfV2ViVmlld1BhZ2VTdGF0ZSBleHRlbmRzIFN0YXRlPFdlYlZpZXdQYWdlPiB7CiAgbGF0ZSBmaW5hbCBXZWJWaWV3Q29udHJvbGxlciBjb250cm9sbGVyOwoKICBAb3ZlcnJpZGUKICB2b2lkIGluaXRTdGF0ZSgpIHsKICAgIHN1cGVyLmluaXRTdGF0ZSgpOwogICAgY29udHJvbGxlciA9IFdlYlZpZXdDb250cm9sbGVyKCkKICAgICAgLi5zZXRKYXZhU2NyaXB0TW9kZShKYXZhU2NyaXB0TW9kZS51bnJlc3RyaWN0ZWQpCiAgICAgIC4ubG9hZFJlcXVlc3QoVXJpLnBhcnNlKCdfX1dFQl9VUkxfU0FGRV9fJykpOwogIH0KCiAgQG92ZXJyaWRlCiAgV2lkZ2V0IGJ1aWxkKEJ1aWxkQ29udGV4dCBjb250ZXh0KSB7CiAgICByZXR1cm4gU2NhZmZvbGQoCiAgICAgIGJvZHk6IFNhZmVBcmVhKGNoaWxkOiBXZWJWaWV3V2lkZ2V0KGNvbnRyb2xsZXI6IGNvbnRyb2xsZXIpKSwKICAgICk7CiAgfQp9Cg==' | base64 -d > lib/main.dart
-            python3 -c "import os; p='lib/main.dart'; c=open(p).read(); c=c.replace('__DART_APP_NAME__', os.environ['DART_APP_NAME']).replace('__WEB_URL_SAFE__', os.environ['WEB_URL_SAFE']); open(p,'w').write(c)"
-
-            sed -i "s/android:label=\"[^\"]*\"/android:label=\"${XML_APP_NAME}\"/" android/app/src/main/AndroidManifest.xml
-
-            python3 -c "p='android/app/src/main/AndroidManifest.xml'; c=open(p).read(); c=c if 'android.permission.INTERNET' in c else c.replace('<application', '<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <application', 1); c=c if 'usesCleartextTraffic' in c else c.replace('<application', '<application android:usesCleartextTraffic=\"true\"', 1); open(p,'w').write(c)"
-
-            echo "type=flutter" >> "$GITHUB_OUTPUT"
-            echo "dir=project_raw/$SAFE_NAME" >> "$GITHUB_OUTPUT"
-            echo "✅ Web2APK project di-generate -> project_raw/$SAFE_NAME"
-
-          else
-            PUBSPEC=$(find project_raw -type f -name pubspec.yaml \
-                      -not -path "*/build/*" -not -path "*/.dart_tool/*" | head -n 1)
-            GRADLEW=$(find project_raw -type f -name gradlew \
-                      -not -path "*/build/*" | head -n 1)
-            SETTINGS=$(find project_raw -type f \
-                      \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
-                      -not -path "*/build/*" | head -n 1)
-
-            echo "pubspec : ${PUBSPEC:-<none>}"
-            echo "gradlew : ${GRADLEW:-<none>}"
-            echo "settings: ${SETTINGS:-<none>}"
-
-            if [ -n "$PUBSPEC" ]; then
-              DIR=$(dirname "$PUBSPEC")
-              echo "type=flutter" >> "$GITHUB_OUTPUT"
-              echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
-              echo "✅ Flutter project → $DIR"
-            elif [ -n "$GRADLEW" ]; then
-              DIR=$(dirname "$GRADLEW")
-              echo "type=gradle"  >> "$GITHUB_OUTPUT"
-              echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
-              echo "✅ Native Gradle project → $DIR"
-            elif [ -n "$SETTINGS" ]; then
-              DIR=$(dirname "$SETTINGS")
-              echo "type=gradle"  >> "$GITHUB_OUTPUT"
-              echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
-              echo "✅ Gradle project (no wrapper) → $DIR"
-            else
-              echo "::error::Project tidak dikenali (bukan Flutter / bukan Gradle)."
-              find project_raw -maxdepth 3
-              exit 1
-            fi
-          fi
-
-      - name: Tune gradle.properties
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.detect.outputs.type }}" = "flutter" ]; then
-            GP="${{ steps.detect.outputs.dir }}/android/gradle.properties"
-          else
-            GP="${{ steps.detect.outputs.dir }}/gradle.properties"
-          fi
+          if [ "$PROJECT_TYPE" = "flutter" ]; then GP="$PROJECT_DIR/android/gradle.properties"; else GP="$PROJECT_DIR/gradle.properties"; fi
           mkdir -p "$(dirname "$GP")"
           touch "$GP"
-          sed -i '/org.gradle.jvmargs/d;/org.gradle.parallel/d;/org.gradle.caching/d;/org.gradle.daemon/d;/org.gradle.configureondemand/d;/org.gradle.workers.max/d' "$GP" || true
-          {
-            echo ""
-            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
-            echo "org.gradle.parallel=true"
-            echo "org.gradle.caching=true"
-            echo "org.gradle.daemon=false"
-            echo "org.gradle.configureondemand=true"
-            echo "org.gradle.workers.max=4"
-          } >> "$GP"
+          # Hanya menambah properti yang belum ada; pengaturan milik project tidak dihapus/diubah.
+          add_prop() { grep -qE "^[[:space:]]*$1[[:space:]]*=" "$GP" || echo "$1=$2" >> "$GP"; }
+          [ -n "$(tail -c1 "$GP")" ] && echo "" >> "$GP"
+          add_prop org.gradle.jvmargs "-Xmx4g -XX:MaxMetaspaceSize=1g"
+          add_prop org.gradle.parallel true
+          add_prop org.gradle.caching true
+          add_prop org.gradle.daemon false
+          add_prop org.gradle.workers.max 4
+          add_prop android.useAndroidX true
+          echo "gradle.properties:"; cat "$GP"
 
-      - name: Speed up Gradle (skip lintVital)
-        run: |
-          set -euo pipefail
+          # Init script: matikan lintVital* (tidak mengubah isi APK, hanya menambah waktu build).
           mkdir -p "$HOME/.gradle/init.d"
-          echo 'Ly8gSW5pdCBzY3JpcHQgR3JhZGxlOiBtYXRpaW4gbGludFZpdGFsKiAoY2VrIGxpbnQgb3RvbWF0aXMgZGkgYXNzZW1ibGVSZWxlYXNlKS4KLy8gR2FrIG5nYXJ1aCBrZSBpc2kgQVBLLCBjdW1hIG5hbWJhaCB3YWt0dSBidWlsZC4KYWxscHJvamVjdHMgewogICAgdGFza3MuY29uZmlndXJlRWFjaCB7IHRhc2sgLT4KICAgICAgICBpZiAodGFzay5uYW1lLnN0YXJ0c1dpdGgoJ2xpbnRWaXRhbCcpKSB7CiAgICAgICAgICAgIHRhc2suZW5hYmxlZCA9IGZhbHNlCiAgICAgICAgfQogICAgfQp9Cg==' | base64 -d > "$HOME/.gradle/init.d/fastbuild.gradle"
-          echo "✅ init script terpasang:"
-          cat "$HOME/.gradle/init.d/fastbuild.gradle"
+          cat > "$HOME/.gradle/init.d/fastbuild.gradle" <<'GRADLE'
+          allprojects {
+              tasks.configureEach { task ->
+                  if (task.name.startsWith('lintVital')) {
+                      task.enabled = false
+                  }
+              }
+          }
+          GRADLE
 
       - name: Use preinstalled NDK (skip download)
         if: env.MODE == 'url'
-        working-directory: ${{ steps.detect.outputs.dir }}
         run: |
           set -euo pipefail
+          cd "$PROJECT_DIR"
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           NDK_VER=$(ls -1 "$SDK/ndk" 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -z "$NDK_VER" ]; then
-            echo "ℹ️ Gak ada NDK preinstalled di $SDK/ndk -- biarin Gradle download."
+            echo "Tidak ada NDK preinstalled di $SDK/ndk; Gradle akan mengunduh bila perlu."
             exit 0
           fi
           for f in android/app/build.gradle.kts android/app/build.gradle; do
             if [ -f "$f" ] && grep -qE 'ndkVersion[[:space:]]*=?[[:space:]]*flutter\.ndkVersion' "$f"; then
               sed -i -E 's/ndkVersion[[:space:]]*=?[[:space:]]*flutter\.ndkVersion/ndkVersion = "'"$NDK_VER"'"/' "$f"
-              echo "✅ $f -> ndkVersion = $NDK_VER (preinstalled, gak perlu download)"
+              echo "$f -> ndkVersion = $NDK_VER (preinstalled)"
               exit 0
             fi
           done
-          echo "ℹ️ Baris 'ndkVersion = flutter.ndkVersion' gak ketemu -- dilewati."
+          echo "Baris 'ndkVersion = flutter.ndkVersion' tidak ditemukan; dilewati."
 
-      - name: Build Flutter APK
-        if: steps.detect.outputs.type == 'flutter'
-        working-directory: ${{ steps.detect.outputs.dir }}
+      - name: Build info (versi tool)
+        run: |
+          echo "::group::Versi tool"
+          java -version 2>&1 | head -n 3
+          if command -v flutter >/dev/null 2>&1; then flutter --version 2>&1 | head -n 3; fi
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          nproc; free -h | head -n 2
+          echo "::endgroup::"
+
+      - name: Build Flutter
+        if: env.PROJECT_TYPE == 'flutter'
         run: |
           set -euo pipefail
+          cd "$PROJECT_DIR"
           flutter config --no-analytics >/dev/null 2>&1 || true
-          [ "$MODE" != "url" ] && flutter pub get
-          BT="${{ github.event.inputs.build_type }}"
-          [ -z "$BT" ] && BT=release
-          flutter build apk --$BT \
-            --target-platform=$TARGET_PLATFORMS \
-            --no-tree-shake-icons \
-            --no-shrink \
-            --no-pub 2>&1 | tee build.log
+          if [ "$MODE" != "url" ]; then flutter pub get; fi
 
-      - name: Build Native APK
-        if: steps.detect.outputs.type == 'gradle'
-        working-directory: ${{ steps.detect.outputs.dir }}
+          case "$ABI_MODE" in
+            both)  TP="--target-platform=android-arm,android-arm64" ;;
+            arm64) TP="--target-platform=android-arm64" ;;
+            arm32) TP="--target-platform=android-arm" ;;
+            split) TP="--target-platform=android-arm,android-arm64 --split-per-abi" ;;
+          esac
+
+          LOG="$GITHUB_WORKSPACE/build.log"
+          : > "$LOG"
+          if [ "$OUTPUT_FORMAT" = "apk" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
+            echo "::group::flutter build apk --$BUILD_TYPE"
+            flutter build apk "--$BUILD_TYPE" $TP --no-tree-shake-icons --no-shrink --no-pub 2>&1 | tee -a "$LOG"
+            echo "::endgroup::"
+          fi
+          if [ "$OUTPUT_FORMAT" = "aab" ] || [ "$OUTPUT_FORMAT" = "both" ]; then
+            echo "::group::flutter build appbundle --$BUILD_TYPE"
+            flutter build appbundle "--$BUILD_TYPE" --target-platform=android-arm,android-arm64 --no-tree-shake-icons --no-pub 2>&1 | tee -a "$LOG"
+            echo "::endgroup::"
+          fi
+
+      - name: Build Native (Gradle)
+        if: env.PROJECT_TYPE == 'gradle'
         run: |
           set -euo pipefail
-          BT="${{ github.event.inputs.build_type }}"
-          [ -z "$BT" ] && BT=release
-          if [ "$BT" = "debug" ]; then TASK="assembleDebug"; else TASK="assembleRelease"; fi
+          cd "$PROJECT_DIR"
+          LOG="$GITHUB_WORKSPACE/build.log"
+          : > "$LOG"
+
+          if [ "$BUILD_TYPE" = "debug" ]; then SUFFIX="Debug"; else SUFFIX="Release"; fi
+          TASKS=""
+          if [ "$OUTPUT_FORMAT" = "apk" ] || [ "$OUTPUT_FORMAT" = "both" ]; then TASKS="assemble$SUFFIX"; fi
+          if [ "$OUTPUT_FORMAT" = "aab" ] || [ "$OUTPUT_FORMAT" = "both" ]; then TASKS="$TASKS bundle$SUFFIX"; fi
+
+          ABI_ARG=""
+          case "$ABI_MODE" in
+            both)  ABI_ARG="-Pandroid.injected.build.abi=armeabi-v7a,arm64-v8a" ;;
+            arm64) ABI_ARG="-Pandroid.injected.build.abi=arm64-v8a" ;;
+            arm32) ABI_ARG="-Pandroid.injected.build.abi=armeabi-v7a" ;;
+          esac
 
           if [ -f gradlew ]; then
             chmod +x gradlew
             CMD="./gradlew"
-            echo "✅ Pakai gradle wrapper"
+            echo "Memakai Gradle wrapper milik project"
           else
-            echo "⚠️ gradlew tidak ada, generate wrapper dulu"
+            echo "gradlew tidak ada; membuat wrapper sementara"
             gradle wrapper --gradle-version 8.7 || true
-            if [ -f gradlew ]; then
-              chmod +x gradlew
-              CMD="./gradlew"
-            else
-              CMD="gradle"
-            fi
+            if [ -f gradlew ]; then chmod +x gradlew; CMD="./gradlew"; else CMD="gradle"; fi
           fi
 
-          echo "Running: $CMD $TASK"
-          $CMD "$TASK" \
-            --parallel --build-cache \
-            -Pandroid.injected.build.abi=$GRADLE_ABIS 2>&1 | tee build.log || {
-              echo "::error::Build gagal. Cek log di atas."
-              tail -100 build.log
-              exit 1
-            }
+          echo "Menjalankan: $CMD $TASKS"
+          # shellcheck disable=SC2086
+          $CMD $TASKS --parallel --build-cache --console=plain $ABI_ARG 2>&1 | tee -a "$LOG" || {
+            echo "::error::Build gagal. Lihat log di atas."
+            tail -100 "$LOG"
+            exit 1
+          }
 
-      - name: Debug - scan all APK
-        if: failure()
-        run: |
-          echo "=== SEMUA APK di project_raw ==="
-          find project_raw -type f -name "*.apk" -exec ls -lh {} \; 2>/dev/null || echo "TIDAK ADA APK"
-          echo ""
-          echo "=== Tree project_raw/app/build/outputs ==="
-          find project_raw -type d -name "outputs" -exec find {} -maxdepth 3 -type d \; 2>/dev/null || true
-          echo ""
-          echo "=== File di outputs ==="
-          find project_raw -type d -name "outputs" -exec find {} -type f \; 2>/dev/null || true
-
-      - name: Locate APK
-        id: locate
+      - name: Collect outputs, sign, and describe
         run: |
           set -euo pipefail
-          APK=""
+          cat > "$RUNNER_TEMP/collect.py" <<'PY'
+          import glob, hashlib, json, os, re, shutil, subprocess, sys, time, zipfile
 
-          if [ "${{ steps.detect.outputs.type }}" = "flutter" ]; then
-            LOG="${{ steps.detect.outputs.dir }}/build.log"
-            if [ -f "$LOG" ]; then
-              REL=$(grep -oE 'Built [^ ]+\.apk' "$LOG" | tail -n1 | sed -E 's/^Built //')
-              if [ -n "$REL" ]; then
-                CAND="${{ steps.detect.outputs.dir }}/$REL"
-                if [ -f "$CAND" ]; then
-                  APK="$CAND"
-                  echo "✅ APK dari build.log (path resmi Flutter): $APK"
-                else
-                  echo "⚠️ build.log nyebut '$REL' tapi file-nya gak ada di $CAND"
-                fi
-              else
-                echo "⚠️ Gak nemu baris 'Built ...apk' di build.log"
-              fi
-            fi
-          fi
+          ws = os.getcwd()
+          proj = os.environ.get('PROJECT_DIR', '.')
+          out = os.path.join(ws, 'out')
+          build_type = os.environ.get('BUILD_TYPE', 'release')
+          fmt = os.environ.get('OUTPUT_FORMAT', 'apk')
+          abi_mode = os.environ.get('ABI_MODE', 'both')
+          os.makedirs(out, exist_ok=True)
+          MIN_BYTES = 30000
 
-          if [ -z "$APK" ]; then
-            echo "↩️ Fallback strategy 1 (exclude intermediates/tmp/kotlin/.gradle)"
-            APK=$(find project_raw -type f -name "*.apk" \
-                  -not -path "*/intermediates/*" \
-                  -not -path "*/tmp/*" \
-                  -not -path "*/kotlin/*" \
-                  -not -path "*/.gradle/*" \
-                  2>/dev/null | head -n 1 || true)
-          fi
-          if [ -z "$APK" ]; then
-            echo "↩️ Fallback strategy 2 (include intermediates)"
-            APK=$(find project_raw -type f -name "*.apk" \
-                  -not -path "*/.gradle/*" \
-                  2>/dev/null | head -n 1 || true)
-          fi
-          if [ -z "$APK" ]; then
-            echo "↩️ Fallback strategy 3 (flutter-build path)"
-            APK=$(find project_raw -type f -name "*.apk" \
-                  -path "*/flutter-build/*" \
-                  2>/dev/null | head -n 1 || true)
-          fi
 
-          if [ -z "$APK" ]; then
-            echo "::error::APK tidak ditemukan setelah semua strategy."
-            echo "=== Isi build.log (100 baris terakhir) ==="
-            tail -100 "${{ steps.detect.outputs.dir }}/build.log" 2>/dev/null || echo "(build.log tidak ada)"
-            echo ""
-            echo "=== Full tree project_raw/app/build ==="
-            find project_raw -type d -name "build" -exec find {} -maxdepth 4 -type d \; 2>/dev/null | head -50 || true
-            echo ""
-            echo "=== Semua file .apk (full scan) ==="
-            find / -type f -name "*.apk" 2>/dev/null | grep -v "/proc/" | head -20 || true
-            exit 1
-          fi
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+              return h.hexdigest()
 
-          APK_DIR=$(dirname "$APK")
-          APK_SIZE=$(stat -c%s "$APK" 2>/dev/null || echo "0")
-          echo "✅ APK ditemukan: $APK"
-          echo "📁 Folder: $APK_DIR"
-          echo "📦 Size: $APK_SIZE bytes"
 
-          if [ "$APK_SIZE" -lt 1000 ]; then
-            echo "::error::APK terlalu kecil ($APK_SIZE bytes), kemungkinan corrupt."
-            exit 1
-          fi
+          def sdk_tool(name):
+              found = shutil.which(name)
+              if found:
+                  return found
+              sdk = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or '/usr/local/lib/android/sdk'
+              versions = sorted(glob.glob(os.path.join(sdk, 'build-tools', '*')), key=lambda p: [int(x) if x.isdigit() else 0 for x in re.split(r'[.\-]', os.path.basename(p))])
+              for v in reversed(versions):
+                  cand = os.path.join(v, name)
+                  if os.path.isfile(cand):
+                      return cand
+              return None
 
-          echo "APK_DIR=$APK_DIR" >> "$GITHUB_ENV"
-          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+          # 1) Kandidat dari log Flutter ("Built build/app/outputs/.../app-release.apk")
+          cands = []
+          log = os.path.join(ws, 'build.log')
+          if os.path.isfile(log):
+              text = open(log, errors='replace').read()
+              for m in re.finditer(r'Built\s+(\S+\.(?:apk|aab))', text):
+                  p = m.group(1)
+                  full = p if os.path.isabs(p) else os.path.join(proj, p)
+                  if os.path.isfile(full):
+                      cands.append(os.path.normpath(full))
+
+          # 2) Fallback: pindai folder output build
+          if not cands:
+              skip_dirs = {'.gradle', 'intermediates', 'tmp', 'node_modules', '.dart_tool', '.git', 'kotlin', 'generated'}
+              found = []
+              for root, dirs, files in os.walk(proj):
+                  dirs[:] = [d for d in dirs if d not in skip_dirs]
+                  for f in files:
+                      full = os.path.join(root, f)
+                      if not f.endswith(('.apk', '.aab')):
+                          continue
+                      if 'outputs' not in full.split(os.sep):
+                          continue
+                      if 'androidTest' in full or f.endswith('-unaligned.apk') or f.endswith('-androidTest.apk'):
+                          continue
+                      found.append(full)
+              want = [p for p in found if (build_type in p.lower())]
+              cands = want or found
+
+          # Filter sesuai format yang diminta
+          if fmt == 'apk':
+              cands = [c for c in cands if c.endswith('.apk')]
+          elif fmt == 'aab':
+              cands = [c for c in cands if c.endswith('.aab')]
+
+          uniq, seen = [], set()
+          for c in cands:
+              if not os.path.isfile(c):
+                  continue
+              digest = sha256(c)
+              if digest in seen:
+                  continue
+              seen.add(digest)
+              uniq.append(c)
+
+          if not uniq:
+              print('::error::APK/AAB tidak ditemukan setelah semua strategi.')
+              os.system('tail -100 "%s" 2>/dev/null || true' % log)
+              os.system('find "%s" -type d -name outputs -exec find {} -maxdepth 4 \\; 2>/dev/null | head -50 || true' % proj)
+              sys.exit(1)
+
+          aapt2 = sdk_tool('aapt2')
+          zipalign = sdk_tool('zipalign')
+          apksigner = sdk_tool('apksigner')
+          keystore = os.path.join(os.environ.get('RUNNER_TEMP', '/tmp'), 'cwolker-debug.keystore')
+
+
+          def ensure_keystore():
+              if os.path.isfile(keystore):
+                  return True
+              try:
+                  subprocess.run(['keytool', '-genkeypair', '-keystore', keystore, '-storepass', 'android', '-keypass', 'android',
+                                  '-alias', 'androiddebugkey', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
+                                  '-dname', 'CN=Android Debug,O=Android,C=US'], check=True, capture_output=True)
+                  return True
+              except Exception as exc:
+                  print('::warning::Gagal membuat keystore debug: %s' % exc)
+                  return False
+
+
+          def is_unsigned(path):
+              if 'unsigned' in os.path.basename(path):
+                  return True
+              if apksigner:
+                  r = subprocess.run([apksigner, 'verify', path], capture_output=True)
+                  return r.returncode != 0
+              return False
+
+
+          def debug_sign(path):
+              """APK release native tanpa tanda tangan tidak dapat diinstal: tanda tangani dengan kunci debug."""
+              if not (zipalign and apksigner and ensure_keystore()):
+                  print('::warning::Tool penandatangan tidak tersedia; APK tetap unsigned (tidak dapat diinstal).')
+                  return path, 'unsigned'
+              aligned = path + '.aligned'
+              signed = re.sub(r'-?unsigned', '', path)
+              if signed == path:
+                  signed = path[:-4] + '-signed.apk'
+              try:
+                  subprocess.run([zipalign, '-f', '-p', '4', path, aligned], check=True, capture_output=True)
+                  subprocess.run([apksigner, 'sign', '--ks', keystore, '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
+                                  '--out', signed, aligned], check=True, capture_output=True)
+                  os.remove(aligned)
+                  return signed, 'debug-key'
+              except Exception as exc:
+                  print('::warning::Gagal menandatangani APK: %s' % exc)
+                  return path, 'unsigned'
+
+
+          def badging(path):
+              info = {}
+              if not aapt2:
+                  return info
+              r = subprocess.run([aapt2, 'dump', 'badging', path], capture_output=True, text=True, errors='replace')
+              if r.returncode != 0:
+                  return info
+              t = r.stdout
+              m = re.search(r"package: name='([^']*)' versionCode='([^']*)' versionName='([^']*)'", t)
+              if m:
+                  info['package'], info['versionCode'], info['versionName'] = m.group(1), m.group(2), m.group(3)
+              m = re.search(r"application-label:'([^']*)'", t)
+              if m:
+                  info['label'] = m.group(1)
+              m = re.search(r"^sdkVersion:'(\d+)'", t, re.M)
+              if m:
+                  info['minSdk'] = int(m.group(1))
+              m = re.search(r"^targetSdkVersion:'(\d+)'", t, re.M)
+              if m:
+                  info['targetSdk'] = int(m.group(1))
+              m = re.search(r"^native-code:\s*(.*)$", t, re.M)
+              if m:
+                  info['abis'] = re.findall(r"'([^']+)'", m.group(1))
+              icons = re.findall(r"application-icon-(\d+):'([^']+)'", t)
+              info['icons'] = [p for _, p in sorted(icons, key=lambda x: int(x[0]), reverse=True)]
+              return info
+
+
+          files, first_apk, first_info = [], None, {}
+          used_names = set()
+          for path in uniq:
+              signing = 'n/a'
+              if path.endswith('.apk'):
+                  if os.path.getsize(path) < MIN_BYTES:
+                      print('::warning::Lewati %s (terlalu kecil)' % path)
+                      continue
+                  if is_unsigned(path):
+                      path, signing = debug_sign(path)
+                  else:
+                      signing = 'debug-key' if build_type == 'debug' else 'build-config'
+              elif os.path.getsize(path) < MIN_BYTES:
+                  print('::warning::Lewati %s (terlalu kecil)' % path)
+                  continue
+
+              base = os.path.basename(path)
+              name = base
+              n = 1
+              while name in used_names:
+                  n += 1
+                  name = re.sub(r'(\.[^.]+)$', r'-%d\1' % n, base)
+              used_names.add(name)
+              dest = os.path.join(out, name)
+              shutil.copyfile(path, dest)
+
+              entry = {'name': name, 'kind': 'apk' if name.endswith('.apk') else 'aab', 'size': os.path.getsize(dest),
+                       'sha256': sha256(dest), 'signing': signing}
+              if entry['kind'] == 'apk':
+                  meta = badging(dest)
+                  for k in ('package', 'versionName', 'versionCode', 'label', 'minSdk', 'targetSdk', 'abis'):
+                      if k in meta:
+                          entry[k] = meta[k]
+                  if first_apk is None:
+                      first_apk, first_info = dest, meta
+              files.append(entry)
+
+          if not files:
+              print('::error::Semua output terlalu kecil / tidak valid.')
+              sys.exit(1)
+
+          # Preview: ikon aplikasi dari APK (PNG), atau ikon kustom Web2APK
+          preview = None
+          try:
+              if first_apk:
+                  with zipfile.ZipFile(first_apk) as z:
+                      names = z.namelist()
+                      pick = next((p for p in first_info.get('icons', []) if p.lower().endswith('.png') and p in names), None)
+                      if not pick:
+                          pngs = [i for i in z.infolist() if i.filename.lower().endswith('.png') and re.search(r'launcher|icon', i.filename, re.I)]
+                          pngs.sort(key=lambda i: i.file_size, reverse=True)
+                          pick = pngs[0].filename if pngs else None
+                      if pick:
+                          with open(os.path.join(out, 'preview.png'), 'wb') as f:
+                              f.write(z.read(pick))
+                          preview = 'preview.png'
+              if not preview and os.environ.get('ICON_SRC') and os.path.isfile(os.environ['ICON_SRC']):
+                  shutil.copyfile(os.environ['ICON_SRC'], os.path.join(out, 'preview.png'))
+                  preview = 'preview.png'
+              if preview and os.path.getsize(os.path.join(out, preview)) > 5 * 1024 * 1024:
+                  os.remove(os.path.join(out, preview))
+                  preview = None
+          except Exception as exc:
+              print('::warning::Preview tidak tersedia: %s' % exc)
+              preview = None
+
+          jobid = os.environ.get('JOB_ID', '')
+          started = int(os.environ.get('START_EPOCH', str(int(time.time()))))
+          info = {
+              'schema': 1,
+              'jobId': jobid,
+              'mode': os.environ.get('MODE', ''),
+              'projectType': os.environ.get('PROJECT_TYPE', ''),
+              'buildType': build_type,
+              'format': fmt,
+              'abiMode': abi_mode,
+              'appName': os.environ.get('APP_NAME', '') or first_info.get('label', ''),
+              'flutterVersion': os.environ.get('FLUTTER_VER', '') if os.environ.get('PROJECT_TYPE') == 'flutter' else '',
+              'builtAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+              'durationSec': int(time.time()) - started,
+              'files': files,
+              'preview': preview,
+          }
+          with open(os.path.join(out, 'build-info.json'), 'w') as f:
+              json.dump(info, f, indent=2)
+
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary:
+              with open(summary, 'a') as f:
+                  f.write('### CWolker build `%s`\n\n| File | Ukuran | Tanda tangan |\n|---|---|---|\n' % jobid)
+                  for e in files:
+                      f.write('| %s | %.1f MB | %s |\n' % (e['name'], e['size'] / 1048576.0, e['signing']))
+          print(json.dumps(info, indent=2))
+          PY
+          python3 "$RUNNER_TEMP/collect.py"
+          ls -lh out
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.jobId }}
-          path: ${{ env.APK_PATH }}
+          path: out
           compression-level: 0
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: error
+
+      - name: Debug - scan all outputs
+        if: failure()
+        run: |
+          echo "=== APK/AAB di workspace ==="
+          find . -type f \( -name "*.apk" -o -name "*.aab" \) -exec ls -lh {} \; 2>/dev/null | head -50 || true
+          echo ""
+          echo "=== 100 baris terakhir build.log ==="
+          tail -100 build.log 2>/dev/null || echo "(build.log tidak ada)"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            { echo '### Build gagal'; echo '```'; tail -40 build.log 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload build log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-log-${{ github.event.inputs.jobId }}
-          path: |
-            ${{ steps.detect.outputs.dir }}/build.log
-            ${{ steps.detect.outputs.dir }}/android/build.log
+          path: build.log
           if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 3
